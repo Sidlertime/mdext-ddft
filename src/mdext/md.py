@@ -78,6 +78,7 @@ class MD:
         dr: float = 0.05,
         Tdamp: float = 100.0,
         Pdamp: float = 100.0,
+        sample_forces: bool = False,
     ) -> None:
         """
         Parameters
@@ -163,17 +164,23 @@ class MD:
         
         # Set up initial atomic configuration and interaction potential:
         setup(lmp, seed)
+        self._cycle_steps = steps_per_thermo * thermo_per_cycle
 
         # Prepare for dynamics:
         lmp.reset_timestep(0)
         lmp.timestep(timestep)  # in femtoseconds
         self.T = T
         self.P = P
+        if sample_forces:
+            # Store the pure pair (internal) forces. Fixes are invoked in the order
+            # they are defined, so this must come before the thermostat and the
+            # external-potential fix, which add their forces in post_force too.
+            lmp.fix("PairForce all store/force")
         if P is None:
             if integrator == "nvt":
                 lmp.fix(f"Ensemble all nvt temp {T} {T} {Tdamp}")
             elif integrator == "langevin":
-                lmp.fix(f"Ensemble all langevin {T} {T} {Tdamp} {seed}")
+                lmp.fix(f"Ensemble all langevin {self.langevin_target(T)} {self.langevin_target(T)} {Tdamp} {seed}")
                 lmp.fix("NVE all nve")
             elif integrator == "brownian":
                 lmp.fix(f"Ensemble all brownian {T} {seed} gamma_t {1/Tdamp}")
@@ -234,11 +241,14 @@ class MD:
             n_atom_types=n_atom_types,
             potential_type=potential_type,
             pe_collect_interval=pe_collect_interval,
+            sample_forces=sample_forces,
         )
         lmp.fix("ext all external pf/callback 1 1")
         lps.set_fix_external_callback("ext", self.force_callback, lps)
         self.curr_density = np.zeros_like(self.force_callback.hist.hist)  # cumulative
         self.curr_velocity = np.zeros_like(self.force_callback.hist.hist)
+        self.curr_force = np.zeros_like(self.force_callback.hist.hist)  # only with sample_forces
+        self.curr_kin = np.zeros_like(self.force_callback.hist.hist)
         
         # Prepare for thermo data collection:
         self.i_thermo = -1  # index of current thermo entry within cycle
@@ -264,12 +274,29 @@ class MD:
         self.i_cycle = 0
         self.curr_density.fill(0.)
         self.curr_velocity.fill(0.)
+        self.curr_force.fill(0.)
+        self.curr_kin.fill(0.)
         self.force_callback.reset_stats()
         self.force_callback.reset_history()
 
     def reset_vext(self, potential: Potential) -> None:
         # reset the external potential
         self.force_callback.potential = potential
+
+    def langevin_target(self, T: float) -> float:
+        """Target temperature to give fix langevin so that the sampled temperature is T.
+
+        Every cycle is a separate LAMMPS `run`, and each run's setup draws a fresh
+        Langevin random force. Velocity Verlet normally applies the same random force
+        in the second half-kick of one step and the first half-kick of the next; at a
+        run boundary these are two independent draws, so the noise variance of that
+        step is halved. With n steps per run the stationary temperature is
+        T (1 - 1/(2n)) (verified: n = 5, 10, 20 give 1.80, 1.90, 1.96 for T = 2;
+        one continuous run gives 2.00). Scaling the target by 2n/(2n - 1) compensates.
+        The friction (Tdamp) is unchanged.
+        """
+        n = self._cycle_steps
+        return T * 2 * n / (2 * n - 1)
 
     def run(self, n_cycles: int, run_name: str, out_filename: str = "") -> None:
         """
@@ -318,6 +345,9 @@ class MD:
             t_cpu = time.time() - self.t_start
             self.curr_density = self.force_callback.density
             self.curr_velocity = self.force_callback.velocity_field
+            if self.force_callback.sample_forces:
+                self.curr_force = self.force_callback.internal_force_density
+                self.curr_kin = self.force_callback.kinetic_stress
             self.i_cycle += 1
             log.info(
                 f"{self.i_cycle:^5d} {T:7.3f} {P:7.3f} {PE:^12.3f} "
@@ -338,6 +368,9 @@ class MD:
                 fp["n"] = self.density
                 fp["V"] = self.force_callback.get_potential()
                 fp["vz"] = self.velocity
+                if self.force_callback.sample_forces:
+                    fp["fz_int"] = self.curr_force
+                    fp["kzz"] = self.curr_kin
                 fp.attrs["T"] = self.T
                 if self.P is not None:
                     fp.attrs["P"] = self.P

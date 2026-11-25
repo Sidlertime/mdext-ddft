@@ -87,8 +87,10 @@ class ForceCallback:
         n_atom_types: int,
         potential_type: int,
         pe_collect_interval: int,
+        sample_forces: bool = False,
     ):
         self.potential = potential
+        self.sample_forces = sample_forces
         self.geometry_type = geometry_type
         self.potential_type = potential_type
         assert 0 <= potential_type <= n_atom_types
@@ -98,6 +100,10 @@ class ForceCallback:
         L = np.array(boxhi) - np.array(boxlo)
         self.hist = Histogram(0.0, geometry_type.r_max(L), dr, n_atom_types)
         self.vel_hist = Histogram(0.0, geometry_type.r_max(L), dr, n_atom_types)
+        if sample_forces:
+            # One-body internal force density rho*<f_int,z> and kinetic stress m*rho*<v_z^2>
+            self.force_hist = Histogram(0.0, geometry_type.r_max(L), dr, n_atom_types)
+            self.kin_hist = Histogram(0.0, geometry_type.r_max(L), dr, n_atom_types)
         self.dr = dr
         self.r = self.hist.bins
 
@@ -117,6 +123,9 @@ class ForceCallback:
     def reset_stats(self) -> None:
         self.hist.reset()
         self.vel_hist.reset()
+        if self.sample_forces:
+            self.force_hist.reset()
+            self.kin_hist.reset()
         self.n_steps = 0
 
     def reset_history(self) -> None:
@@ -144,6 +153,20 @@ class ForceCallback:
         MPI.COMM_WORLD.Allreduce(MPI.IN_PLACE, result)
         return result
     
+    @property
+    def internal_force_density(self) -> np.ndarray:
+        """Internal (pair) force density rho * <f_int,z>, same geometry/units as density."""
+        result = self.force_hist.hist * self.w_bins[:, None] / self.n_steps
+        MPI.COMM_WORLD.Allreduce(MPI.IN_PLACE, result)
+        return result
+
+    @property
+    def kinetic_stress(self) -> np.ndarray:
+        """Kinetic stress m * rho * <v_z^2> (zz component)."""
+        result = self.kin_hist.hist * self.w_bins[:, None] / self.n_steps
+        MPI.COMM_WORLD.Allreduce(MPI.IN_PLACE, result)
+        return result
+
     def get_potential(self) -> np.ndarray:
         """Get the potential on the histogram grid."""
         V = np.zeros_like(self.hist.hist)
@@ -223,6 +246,19 @@ class ForceCallback:
             type_mask = local_types == i_type + 1
             vel_weights[type_mask, i_type] = v[type_mask, 2] * inv_perpendicular_volume
         self.vel_hist.add_events(r, vel_weights)
+
+        if self.sample_forces:
+            from lammps import LMP_STYLE_ATOM, LMP_TYPE_ARRAY
+            f_pair = lps.numpy.extract_fix("PairForce", LMP_STYLE_ATOM, LMP_TYPE_ARRAY)[:nlocal]
+            mass = lps.numpy.extract_atom("mass")[types[:nlocal]]  # per-type mass
+            f_weights = np.zeros((nlocal, self.force_hist.n_w))
+            k_weights = np.zeros((nlocal, self.kin_hist.n_w))
+            for i_type in range(self.force_hist.n_w):
+                type_mask = types[:nlocal] == i_type + 1
+                f_weights[type_mask, i_type] = f_pair[type_mask, 2] * inv_perpendicular_volume
+                k_weights[type_mask, i_type] = mass[type_mask] * v[type_mask, 2] ** 2 * inv_perpendicular_volume
+            self.force_hist.add_events(r, f_weights)
+            self.kin_hist.add_events(r, k_weights)
 
         self.n_steps += 1
         

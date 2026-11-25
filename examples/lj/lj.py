@@ -37,6 +37,7 @@ def main(args) -> None:
     equilibration_steps = args["equilibration_steps"] # equilibration cycles
     collection_steps = args["collection_steps"] # collection cycles
     Tdamp = args["Tdamp"]
+    Tdamp_equil = args.get("Tdamp_equil")  # None: same thermostat for equilibration (old protocol)
     h5_file = args.get("h5_file")
 
     # Determine which potential to use for the active collection phase
@@ -79,7 +80,7 @@ def main(args) -> None:
                 integrator=args["integrator"],
                 T=T,
                 P=P,
-                seed=i+1,
+                seed=i+1+args.get("seed_offset", 0),
                 potential=zero_potential,
                 geometry_type=mdext.geometry.Planar,
                 n_atom_types=1,
@@ -89,11 +90,17 @@ def main(args) -> None:
                 units="lj",
                 timestep=args["dt"],
                 dr=args["dr"],
-                Tdamp=Tdamp,
+                Tdamp=Tdamp_equil if Tdamp_equil else Tdamp,
+                sample_forces=args.get("sample_forces", False),
             )
 
             os.makedirs(f"{results_path}/trials/{i}", exist_ok=True)
             md.run(equilibration_steps, "equilibration", f"{results_path}/trials/{i}/equilibration")
+            if Tdamp_equil:
+                # Strong thermostat only for equilibration (the minimized start is far below T),
+                # then the physical friction gamma = 1/Tdamp for the collection.
+                md.lmp.unfix("Ensemble")
+                md.lmp.fix(f"Ensemble all langevin {md.langevin_target(T)} {md.langevin_target(T)} {Tdamp} {i + 1 + args.get('seed_offset', 0) + 1000000}")
             md.reset_stats()
             md.reset_vext(active_potential)
             md.run(collection_steps, "collection", f"{results_path}/trials/{i}/collection")
@@ -113,6 +120,7 @@ def main(args) -> None:
         s, p, d = 2, 5000, 10000  # unchanged from the original single-run sampling/correlation/dump params
         replica_etas = []
         replica_curves = []  # (time_actual, running_viscosity) per valid replica, for the combined plot
+        replica_T = []  # (T at end of equilibration, mean T during NVE sampling) per replica
         for rep in range(n_replicas):
             replica_path = f"{results_path}/replicas/{rep:02d}"
             os.makedirs(replica_path, exist_ok=True)
@@ -131,9 +139,10 @@ def main(args) -> None:
                 units="lj",
                 timestep=args["dt"],
                 dr=args["dr"],
-                Tdamp=Tdamp,
+                Tdamp=Tdamp_equil if Tdamp_equil else Tdamp,
             )
             md.run(args["equilibration_steps"], "equilibration")
+            T_equil_end = float(md.lps.get_thermo("temp"))
             md.lmp.command("reset_timestep 0")
             # Disable thermostat und use NVE
             md.lmp.command("unfix Ensemble")
@@ -145,6 +154,9 @@ def main(args) -> None:
             md.lmp.command("variable pxy equal c_myPress[4]")
             md.lmp.command("variable pxz equal c_myPress[5]")
             md.lmp.command("variable pyz equal c_myPress[6]")
+            # Actual temperature during the NVE sampling (enters the Green-Kubo prefactor V/(kT))
+            n_gk = args["diffusion_steps"]
+            md.lmp.command(f"fix TAVG all ave/time 10 {n_gk // 10} {n_gk} c_myTemp")
 
             # Run the autocorrelation over NVE trajectory
             md.lmp.command(
@@ -156,13 +168,16 @@ def main(args) -> None:
             # Analyze results using actual simulation box volume
             boxlo, boxhi = md.lps.extract_box()[:2]
             volume = float(np.prod(np.array(boxhi) - np.array(boxlo)))
+            T_nve = float(md.lps.extract_fix("TAVG", 0, 0))
+            # eta at the measured temperature; the nominal-T value is kept for comparison with old runs
             final_viscosity, running_viscosity, time_actual = analyze_visc_gk(
-                f"{replica_path}/visc_data.txt", T, volume, args["dt"]
+                f"{replica_path}/visc_data.txt", T_nve, volume, args["dt"]
             )
+            replica_T.append((T_equil_end, T_nve))
             if final_viscosity is None:
                 print(f"[replica {rep+1}/{n_replicas}] FAILED (no valid data block) - skipping")
                 continue
-            print(f"[replica {rep+1}/{n_replicas}] eta = {final_viscosity:.4f}")
+            print(f"[replica {rep+1}/{n_replicas}] eta = {final_viscosity:.4f}  (T_equil_end = {T_equil_end:.3f}, T_nve = {T_nve:.3f})")
             replica_etas.append(final_viscosity)
             replica_curves.append((time_actual, running_viscosity))
 
@@ -179,6 +194,11 @@ def main(args) -> None:
                 "per_replica_eta": replica_etas.tolist(),
                 "mean_eta": mean_eta,
                 "stderr_eta": stderr_eta,
+                "eta_uses": "measured mean NVE temperature in the Green-Kubo prefactor",
+                "per_replica_T_equil_end": [t[0] for t in replica_T],
+                "per_replica_T_nve": [t[1] for t in replica_T],
+                "mean_T_nve": float(np.mean([t[1] for t in replica_T])),
+                "Tdamp_equil": Tdamp_equil,
             }, f, indent=4)
 
         plt.figure(figsize=(8, 5))
@@ -283,6 +303,9 @@ if __name__ == "__main__":
         "mu": (float, 5.0),
         "sigma": (float, 2.0),
         "h5_file": (str, None), # Target HDF5 file containing external potential
+        "sample_forces": (bool, False), # also sample internal force density and kinetic stress
+        "Tdamp_equil": (float, None), # stronger thermostat during equilibration only (e.g. 0.1)
+        "seed_offset": (int, 0), # trial i uses seed i+1+seed_offset (split one run over several processes)
     }
 
     parser = argparse.ArgumentParser()
