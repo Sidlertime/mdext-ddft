@@ -2,17 +2,21 @@
 
 Molecular dynamics in external potentials using PyLAMMPS. This is a fork of
 [mdext](https://github.com/shankar1729/mdext), extended to generate the reference data
-for **underdamped dynamical density functional theory (DDFT)**: time-resolved density
-and velocity profiles of a Lennard-Jones fluid in 1D external potentials, simulated
+for **underdamped dynamical density functional theory (DDFT)**: time-resolved density,
+current and internal-force profiles of a Lennard-Jones fluid in 1D external potentials, simulated
 with a Langevin thermostat.
 
 The data is used by [neural-ddft-pcm](https://github.com/Sidlertime/neural-ddft-pcm) to
 train and evaluate a hybrid DDFT model (PCM free-energy functional + learned
 superadiabatic force). Changes compared to upstream:
-- velocity profiles `vz` in the collected HDF5 files;
+- current profiles `vz` (= n⟨v_z⟩) in the collected HDF5 files;
+- force sampling: internal force density `fz_int` and kinetic stress `kzz` (`--sample_forces`);
+- corrected temperature: strong thermostat during equilibration (`--Tdamp_equil`) and a
+  correction of the noise lost at LAMMPS run boundaries (see
+  [Temperature](#temperature-corrected-protocol-v20-and-the-report-data-v10-report));
 - tabulated external potentials (`InterpolatedPotential`, `lj.py --h5_file`);
 - Green-Kubo viscosity with independent replicas;
-- the potential definitions and run scripts in `examples/lj/`.
+- the potential definitions and run scripts in `examples/lj/` (`run_collection.sh`, `average_chunks.py`).
 
 ## Installation
 
@@ -55,9 +59,9 @@ python potentials.py mg1
 TRIALS=1 EQUIL=10 COLLECT=10 TAG=smoketest ./run_collection.sh mg1
 ```
 
-The log should contain `Using InterpolatedPotential from mg1.h5`, and
-`results/<date>_smoketest_mg1_langevin_01/avg_1/` should contain `collection.000.h5` to
-`collection.009.h5`.
+`logs/smoketest_mg1_c0.log` should contain `Using InterpolatedPotential from mg1.h5`, and
+`results/<date>_smoketest_mg1/avg_1/` should contain `collection.000.h5` to `collection.009.h5`
+with the keys `n`, `vz`, `fz_int`, `kzz`, `r` and `V`.
 
 ## Reproducing the reference data
 
@@ -102,51 +106,75 @@ python potentials.py --list       # prints all names and value ranges
 ### 2. Langevin reference trajectories
 
 `run_collection.sh` simulates one or more potentials with the settings of the reference data:
-- each trial equilibrates for 200 cycles (2τ) without the external potential;
-- the potential is then switched on, and 400 frames (4τ) are collected;
-- the trials are averaged.
+- each trial starts from a minimised configuration and equilibrates for 200 cycles (2τ) without
+  the external potential, under a strong Langevin thermostat (Tdamp = 0.1);
+- the potential is then switched on and 400 frames (4τ) are collected at the physical friction
+  γ = 1/Tdamp = 0.1;
+- the trials are averaged. Trial i uses the random seed i + 1, so the result does not depend on
+  how the trials are split over processes (`CHUNKS`).
 
 ```bash
-./run_collection.sh gaussian mg1 mg2 s1 s2 s3 gausin1     # 500 trials each
-TRIALS=2000 ./run_collection.sh 3a 3b 3c 3d               # 2000 trials each
-
-# friction study, gamma = 1/Tdamp
-TDAMP=20 TAG=ref_gamma005 ./run_collection.sh 3a gaussian # gamma = 0.05
-TDAMP=2  TAG=ref_gamma05  ./run_collection.sh 3a gaussian # gamma = 0.5
+CHUNKS=4 ./run_collection.sh mg1 mg2 s1 s2 s3 gausin1 3b 3c 3d   # 500 trials each
+TRIALS=2000 CHUNKS=8 ./run_collection.sh 3a s1 mg2 s2 gausin1   # 2000 trials each
+TDAMP=20 TAG=ref_gamma005 ./run_collection.sh gaussian           # friction study, gamma = 0.05
 ```
 
-- **Runtime:** one trial takes about 17 s on one CPU core, so 500 trials take about 2.4 h
-  per potential. Trials run sequentially inside one process. To parallelize, start
-  separate `run_collection.sh` calls (one per potential).
-- **Output:**
-  `results/<date>_<TAG>_<potential>_langevin_01/avg_<trials>/collection.NNN.h5`. Each file is
-  one frame with the keys `r` (grid), `n` (density), `vz` (velocity) and `V` (external
-  potential). The trials themselves are kept in `trials/`.
+- **Runtime:** one trial takes about 17 s on one CPU core (about 20 s with force sampling), so
+  500 trials take about 2.4 h per core. `CHUNKS=n` runs n processes in parallel.
+- **Output:** `results/<date>_<TAG>_<potential>/avg_<trials>/collection.NNN.h5`, one file per
+  frame, with
+  - `r` (grid) and `V` (external potential);
+  - `n`: density;
+  - `vz`: the particle **current** J = n⟨v_z⟩ (not the velocity; v = J/n);
+  - `fz_int`: internal (pair) force density n⟨f_int,z⟩, and `kzz`: kinetic stress m n⟨v_z²⟩
+    (force sampling, `SAMPLE_FORCES=1`).
+
+  The trials of each chunk stay in `results/<date>_<TAG>_<potential>_c<k>_langevin_01/trials/`;
+  delete them once the average is written.
 - **For neural-ddft-pcm:** link each `avg_<trials>` folder to
-  `neural-ddft-pcm/data/lj_data/ref_<potential>_langevin_01/avg_<trials>`, the path used by
-  its configs, e.g.
+  `neural-ddft-pcm/data/lj_data/ref_<dataset>_langevin_01/avg_<trials>`. The final results use
+  the dataset names `<potential>_full` (2000 trials) and `<potential>_trueT` (500 trials), e.g.
 
   ```bash
-  mkdir -p ../../../neural-ddft-pcm/data/lj_data/ref_mg1_langevin_01
-  ln -s "$PWD/results/<date>_ref_mg1_langevin_01/avg_500" ../../../neural-ddft-pcm/data/lj_data/ref_mg1_langevin_01/avg_500
+  mkdir -p ../../../neural-ddft-pcm/data/lj_data/ref_3a_full_langevin_01
+  ln -s "$PWD/results/<date>_ref_3a/avg_2000" ../../../neural-ddft-pcm/data/lj_data/ref_3a_full_langevin_01/avg_2000
   ```
+
+#### Temperature: corrected protocol (v2.0) and the report data (v1.0-report)
+
+The data of the IDP report was generated with two errors in the temperature, found later by
+force sampling:
+1. **Equilibration too cold.** The minimised start has almost no potential energy; after
+   drawing velocities at T = 2, equipartition halves T, and the weak thermostat (Tdamp = 10)
+   cannot recover within the 2τ equilibration. The collection then heated from T ≈ 0.94 to 1.5.
+   Fix: `--Tdamp_equil 0.1` (strong thermostat during the equilibration only).
+2. **Run boundaries remove noise.** mdext runs LAMMPS in cycles of `run 10`; each `run` draws
+   a fresh Langevin random force, so the step at a run boundary gets half the noise variance.
+   The stationary temperature is T (1 − 1/(2n)) for n steps per run, i.e. 1.90 instead of 2.
+   Fix: `MD.langevin_target` scales the thermostat target by 2n/(2n − 1) (verified in plain
+   LAMMPS: n = 5, 10, 20 give 1.80, 1.90, 1.96 without and 2.00 with the correction).
+
+With both fixes the density-weighted kinetic temperature kzz/n − m v² is 2.00 at the start of
+every collection. Strongly driven potentials heat up locally while they flow (e.g. 3b to about
+2.15), which is physical. To regenerate the report data, use the tag `v1.0-report` of this
+repository (`TRIALS=2000 ./run_collection.sh 3a`, no force sampling).
 
 ### 3. Viscosity (Green-Kubo)
 
 The viscosity η of the bulk fluid enters the DDFT momentum equation. It is measured from the
-stress autocorrelation:
-- 16 independent replicas;
-- equilibration under the Langevin thermostat (Tdamp = 10);
-- sampling in NVE.
+stress autocorrelation in 16 independent replicas: equilibration under a strong Langevin
+thermostat, then sampling in NVE. The measured mean NVE temperature enters the Green-Kubo
+prefactor V/(kT).
 
 ```bash
-python lj.py --run_type visc_gk --integrator langevin --Tdamp 10 \
-    --equilibration_steps 5000 --diffusion_steps 10000 --N_replicas 16
-python plot_visc_gk.py results/<date>_lj_visc_gk_langevin_01
+python lj.py --run_id visc_gk --run_type visc_gk --integrator langevin --Tdamp 10 --Tdamp_equil 0.1 \
+    --equilibration_steps 500 --diffusion_steps 10000 --N_replicas 16
+python plot_visc_gk.py results/<date>_visc_gk_langevin_01
 ```
 
-The result is η = 0.81 ± 0.07 (mean ± standard error over 16 replicas). Single replicas
-scatter strongly (0.33–1.24), so use the mean, not a single run.
+The result is η = 0.912 ± 0.076 (mean ± standard error over 16 replicas, T = 2.005 during the
+sampling). Single replicas scatter strongly, so use the mean, not a single run. The report used
+η = 0.81 ± 0.07 from equilibrations at the wrong temperature (and 0.6944 for the solver).
 
 ## Additional information
 
